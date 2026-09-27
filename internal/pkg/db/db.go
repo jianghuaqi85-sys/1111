@@ -106,6 +106,23 @@ type PromoCode struct {
 	IsActive     bool      `gorm:"default:true"`
 }
 
+// DLQRecord 死信消息审计与补偿记录
+type DLQRecord struct {
+	gorm.Model
+	Topic         string     `gorm:"not null;index"`
+	OrderNo       string     `gorm:"index"`
+	UserID        uint       `gorm:"not null;index"`
+	EventID       uint       `gorm:"not null;index"`
+	ShowID        uint       `gorm:"index"`
+	TicketTypeID  uint       `gorm:"not null;index"`
+	Quantity      int        `gorm:"not null;default:1"`
+	Payload       string     `gorm:"type:text;not null"`
+	ErrorMessage  string     `gorm:"type:text"`
+	RetryCount    int        `gorm:"default:0"`
+	Status        string     `gorm:"not null;default:pending;index"` // pending, compensated, already_succeeded, replayed, manual_hold
+	CompensatedAt *time.Time
+}
+
 func NewConnection(dsn string, maxOpenConns, maxIdleConns, connMaxLifetime int) (*gorm.DB, error) {
 	return NewConnectionWithIdleTime(dsn, maxOpenConns, maxIdleConns, connMaxLifetime, 0)
 }
@@ -136,7 +153,7 @@ func NewConnectionWithIdleTime(dsn string, maxOpenConns, maxIdleConns, connMaxLi
 }
 
 func Migrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&User{}, &Event{}, &TicketType{}, &Ticket{}, &PromoCode{}, &TicketTransfer{}, &Show{}, &MarketplaceListing{}); err != nil {
+	if err := db.AutoMigrate(&User{}, &Event{}, &TicketType{}, &Ticket{}, &PromoCode{}, &TicketTransfer{}, &Show{}, &MarketplaceListing{}, &DLQRecord{}); err != nil {
 		return err
 	}
 

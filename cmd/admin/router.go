@@ -123,6 +123,16 @@ func NewAdminRouter(db *gorm.DB, jwtSecret string, redisClient *redis.Client, al
 			adminTransfer.POST("/:id/approve", transferHandler.ApproveTransfer)
 			adminTransfer.POST("/:id/reject", transferHandler.RejectTransfer)
 		}
+
+		// 死信队列审计与补偿管理
+		dlqRepo := repository.NewDLQRepository(db)
+		dlqHandler := handler.NewDLQHandler(dlqRepo)
+		adminDLQ := admin.Group("/dlq")
+		{
+			adminDLQ.GET("", dlqHandler.ListDLQRecords)
+			adminDLQ.GET("/:id", dlqHandler.GetDLQRecord)
+			adminDLQ.POST("/:id/replay", dlqHandler.ReplayRecord)
+		}
 	}
 
 	// 管理员也需要登录接口

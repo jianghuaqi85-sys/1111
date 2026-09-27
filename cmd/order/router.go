@@ -89,6 +89,15 @@ func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisCli
 			kafkaEnabled = false
 		} else {
 			go kafkaConsumer.Start(ctx)
+
+			// 启动死信队列 (DLQ) 自动补偿引擎
+			dlqConsumer, dlqErr := mq.NewDLQConsumer(kafkaBrokers, db, hub, redisWrapper)
+			if dlqErr != nil {
+				log.Printf("[Order] Failed to initialize DLQ compensator: %v", dlqErr)
+			} else {
+				go dlqConsumer.Start(ctx)
+				log.Printf("[Order] Kafka DLQ automated compensator started")
+			}
 		}
 	}
 

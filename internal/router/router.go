@@ -119,6 +119,15 @@ func NewRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *
 				log.Printf("[Router] Failed to create Kafka consumer: %v", err)
 			} else {
 				go kafkaConsumer.Start(ctx)
+
+				// 启动死信队列 (DLQ) 自动补偿引擎
+				dlqConsumer, dlqErr := mq.NewDLQConsumer(kafkaBrokers, db, hub, redisWrapper)
+				if dlqErr != nil {
+					log.Printf("[Router] Failed to create DLQ consumer: %v", dlqErr)
+				} else {
+					go dlqConsumer.Start(ctx)
+					log.Printf("[Router] Kafka DLQ automated compensator started")
+				}
 			}
 		}
 	}
@@ -325,6 +334,16 @@ func NewRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *
 			adminTransfer.GET("/pending", transferHandler.GetPendingTransfers)
 			adminTransfer.POST("/:id/approve", transferHandler.ApproveTransfer)
 			adminTransfer.POST("/:id/reject", transferHandler.RejectTransfer)
+		}
+
+		// 死信队列审计与补偿管理
+		dlqRepo := repository.NewDLQRepository(db)
+		dlqHandler := handler.NewDLQHandler(dlqRepo)
+		adminDLQ := admin.Group("/dlq")
+		{
+			adminDLQ.GET("", dlqHandler.ListDLQRecords)
+			adminDLQ.GET("/:id", dlqHandler.GetDLQRecord)
+			adminDLQ.POST("/:id/replay", dlqHandler.ReplayRecord)
 		}
 	}
 
