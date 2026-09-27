@@ -63,7 +63,7 @@ func main() {
 	g, ctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
-		return startOrderServer(ctx, database, cfg.AppPort, cfg.JWT.Secret, redisClient.Client(), cfg.AllowOrigins)
+		return startOrderServer(ctx, database, cfg.AppPort, cfg.JWT.Secret, redisClient.Client(), cfg.AllowOrigins, cfg.Kafka.Brokers, cfg.Kafka.Enabled, cfg.WsGateway.Enabled, cfg.WsGateway.InstanceID)
 	})
 
 	sigChan := make(chan os.Signal, 1)
@@ -85,8 +85,8 @@ func main() {
 	}
 }
 
-func startOrderServer(ctx context.Context, database *gorm.DB, port int, jwtSecret string, redisClient *goredis.Client, allowOrigins []string) error {
-	r := NewOrderRouter(ctx, database, jwtSecret, redisClient, allowOrigins)
+func startOrderServer(ctx context.Context, database *gorm.DB, port int, jwtSecret string, redisClient *goredis.Client, allowOrigins []string, kafkaBrokers []string, kafkaEnabled bool, wsEnabled bool, instanceID string) error {
+	r := NewOrderRouter(ctx, database, jwtSecret, redisClient, allowOrigins, kafkaBrokers, kafkaEnabled, wsEnabled, instanceID)
 
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),

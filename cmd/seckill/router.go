@@ -13,7 +13,6 @@ import (
 	"order-system/internal/handler"
 	"order-system/internal/middleware"
 	"order-system/internal/mq"
-	"order-system/internal/pkg/cache"
 	"order-system/internal/pkg/constants"
 	"order-system/internal/pkg/redis/pkgredis"
 	"order-system/internal/pkg/ws"
@@ -46,43 +45,30 @@ func NewSeckillRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisC
 	ticketRepo := repository.NewTicketRepository(db)
 	redisWrapper := pkgredis.NewClientFromRaw(redisClient)
 
-	localCache, err := cache.NewLocalCache(100_000, 64<<20)
-	if err != nil {
-		log.Printf("[Seckill] Failed to create local cache: %v", err)
-	}
-
 	// === WebSocket Hub ===
 	hub := ws.NewHub(jwtSecret, redisClient)
 	if len(allowOrigins) > 0 {
 		hub.SetAllowedOrigins(allowOrigins)
 	}
 
-	// === 消息队列 ===
+	// === 消息队列生产者 ===
 	var ticketProducer service.TicketPublisher
 
 	if kafkaEnabled && len(kafkaBrokers) > 0 {
-		log.Printf("[Seckill] Using Kafka: brokers=%v", kafkaBrokers)
+		log.Printf("[Seckill] Using Kafka producer: brokers=%v", kafkaBrokers)
 		kafkaProducer, err := mq.NewTicketProducer(kafkaBrokers)
 		if err != nil {
 			log.Printf("[Seckill] Failed to create Kafka producer: %v, falling back to Redis Stream", err)
 			kafkaEnabled = false
 		} else {
 			ticketProducer = kafkaProducer
-			kafkaConsumer, err := mq.NewTicketConsumer(kafkaBrokers, db, hub, redisWrapper, localCache)
-			if err != nil {
-				log.Printf("[Seckill] Failed to create Kafka consumer: %v", err)
-			} else {
-				go kafkaConsumer.Start(ctx)
-			}
 		}
 	}
 
 	if !kafkaEnabled {
-		log.Printf("[Seckill] Using Redis Stream")
+		log.Printf("[Seckill] Using Redis Stream producer")
 		redisProducer := mq.NewRedisStreamProducer(redisWrapper)
 		ticketProducer = redisProducer
-		redisConsumer := mq.NewRedisStreamConsumer(redisWrapper, db, hub)
-		go redisConsumer.Start(ctx)
 	}
 
 	// === 服务层 ===
@@ -99,9 +85,6 @@ func NewSeckillRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisC
 	// 排队管理器
 	queueManager := queue.NewQueueManager(redisClient)
 	queueHandler := handler.NewQueueHandler(queueManager, hub)
-
-	// 启动票务过期检查
-	go service.StartTicketExpireChecker(ctx, ticketRepo, ticketTypeRepo, redisWrapper, 1*time.Minute)
 
 	// ========== 路由注册 ==========
 

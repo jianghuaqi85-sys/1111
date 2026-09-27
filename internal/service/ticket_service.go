@@ -104,8 +104,8 @@ func (s *TicketService) PurchaseTicket(ctx context.Context, input *PurchaseTicke
 		activityID = fmt.Sprintf("ticket:%d", input.EventID)
 	}
 
-	result, err := s.redis.SeckillDeduct(ctx, activityID,
-		fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID))
+	result, err := s.redis.SeckillDeductWithQuantity(ctx, activityID,
+		fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID), input.Quantity, ticketType.MaxPerUser)
 	if err != nil {
 		return nil, fmt.Errorf("购票失败: %w", err)
 	}
@@ -119,8 +119,8 @@ func (s *TicketService) PurchaseTicket(ctx context.Context, input *PurchaseTicke
 
 	orderMsg := mq.NewTicketMessageWithShow(input.UserID, input.EventID, input.ShowID, input.TicketTypeID, input.Quantity)
 	if err := s.producer.PublishTicket(ctx, orderMsg); err != nil {
-		s.redis.SeckillRollback(ctx, activityID,
-			fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID))
+		s.redis.SeckillRollbackWithQuantity(ctx, activityID,
+			fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID), input.Quantity)
 		return nil, fmt.Errorf("下单失败: %w", err)
 	}
 
@@ -225,7 +225,14 @@ func (s *TicketService) PayTicket(userID, ticketID uint) error {
 		return err
 	}
 
-	return s.ticketRepo.UpdateStatus(ticketID, constants.TicketStatusPaid)
+	updated, err := s.ticketRepo.UpdateStatusWithCondition(ticketID, ticket.Status, constants.TicketStatusPaid)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return fmt.Errorf("票务状态已改变，支付失败")
+	}
+	return nil
 }
 
 func (s *TicketService) CancelTicket(ctx context.Context, userID, ticketID uint) error {
@@ -243,16 +250,20 @@ func (s *TicketService) CancelTicket(ctx context.Context, userID, ticketID uint)
 		return err
 	}
 
-	// 使用事务保证状态更新和库存回滚的原子性
+	// 使用事务保证状态更新和库存回滚的原子性（基于当前状态的乐观锁）
 	err = s.db.Transaction(func(tx *gorm.DB) error {
-		// 更新票务状态
-		if err := tx.Model(&db.Ticket{}).Where("id = ?", ticketID).
-			Update("status", constants.TicketStatusCancelled).Error; err != nil {
-			return fmt.Errorf("failed to update ticket status: %w", err)
+		// 乐观锁更新票务状态
+		result := tx.Model(&db.Ticket{}).Where("id = ? AND status = ?", ticketID, ticket.Status).
+			Update("status", constants.TicketStatusCancelled)
+		if result.Error != nil {
+			return fmt.Errorf("failed to update ticket status: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return fmt.Errorf("票务状态已改变，取消失败")
 		}
 
-		// 回滚数据库库存（原子扣减）
-		result := tx.Model(&db.TicketType{}).Where("id = ?", ticket.TicketTypeID).
+		// 回滚数据库库存（原子增加）
+		result = tx.Model(&db.TicketType{}).Where("id = ?", ticket.TicketTypeID).
 			Update("stock", gorm.Expr("stock + ?", ticket.Quantity))
 		if result.Error != nil {
 			return fmt.Errorf("failed to rollback stock: %w", result.Error)
@@ -273,8 +284,8 @@ func (s *TicketService) CancelTicket(ctx context.Context, userID, ticketID uint)
 	} else {
 		activityID = fmt.Sprintf("ticket:%d", ticket.EventID)
 	}
-	s.redis.SeckillRollback(ctx, activityID,
-		fmt.Sprint(ticket.TicketTypeID), fmt.Sprint(userID))
+	s.redis.SeckillRollbackWithQuantity(ctx, activityID,
+		fmt.Sprint(ticket.TicketTypeID), fmt.Sprint(userID), ticket.Quantity)
 
 	return nil
 }
@@ -293,5 +304,42 @@ func (s *TicketService) UseTicket(userID, ticketID uint) error {
 		return err
 	}
 
-	return s.ticketRepo.UpdateStatus(ticketID, constants.TicketStatusUsed)
+	updated, err := s.ticketRepo.UpdateStatusWithCondition(ticketID, ticket.Status, constants.TicketStatusUsed)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return fmt.Errorf("票务状态已改变，核销失败")
+	}
+	return nil
 }
+
+func (s *TicketService) GetTicketByOrderNo(userID uint, orderNo string) (*TicketOutput, error) {
+	ticket, err := s.ticketRepo.FindByOrderNo(orderNo)
+	if err != nil || ticket == nil {
+		return nil, fmt.Errorf("订单不存在")
+	}
+
+	if ticket.UserID != userID {
+		return nil, fmt.Errorf("access denied")
+	}
+
+	tt, _ := s.ticketTypeRepo.FindByID(ticket.TicketTypeID)
+	ticketName := ""
+	if tt != nil {
+		ticketName = tt.Name
+	}
+
+	return &TicketOutput{
+		ID:         ticket.ID,
+		OrderNo:    ticket.OrderNo,
+		EventID:    ticket.EventID,
+		TicketName: ticketName,
+		Quantity:   ticket.Quantity,
+		TotalPrice: ticket.TotalPrice,
+		Status:     ticket.Status,
+		QRCode:     ticket.QRCode,
+		CreatedAt:  ticket.CreatedAt.Format("2006-01-02 15:04:05"),
+	}, nil
+}
+

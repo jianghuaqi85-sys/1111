@@ -16,10 +16,12 @@ type TicketRepository interface {
 	FindByStatus(status string, page, limit int) ([]db.Ticket, int64, error)
 	FindExpiredReserved(olderThan time.Time, limit int) ([]db.Ticket, error)
 	UpdateStatus(id uint, status string) error
+	UpdateStatusWithCondition(id uint, oldStatus, newStatus string) (bool, error)
 	UpdateOwner(id uint, newUserID uint) error
 	UpdateOrderNo(id uint, orderNo string) error
 	CountByUserAndTicketType(userID, ticketTypeID uint) (int64, error)
 	ExistsByOrderNo(orderNo string) (bool, error)
+	FindByOrderNo(orderNo string) (*db.Ticket, error)
 }
 
 type ticketRepository struct {
@@ -80,6 +82,11 @@ func (r *ticketRepository) UpdateStatus(id uint, status string) error {
 	return r.db.Model(&db.Ticket{}).Where("id = ?", id).Update("status", status).Error
 }
 
+func (r *ticketRepository) UpdateStatusWithCondition(id uint, oldStatus, newStatus string) (bool, error) {
+	result := r.db.Model(&db.Ticket{}).Where("id = ? AND status = ?", id, oldStatus).Update("status", newStatus)
+	return result.RowsAffected > 0, result.Error
+}
+
 func (r *ticketRepository) UpdateOrderNo(id uint, orderNo string) error {
 	return r.db.Model(&db.Ticket{}).Where("id = ?", id).Update("order_no", orderNo).Error
 }
@@ -126,3 +133,12 @@ func (r *ticketRepository) UpdateOwner(id uint, newUserID uint) error {
 	return r.db.Model(&db.Ticket{}).Where("id = ?", id).
 		Updates(map[string]interface{}{"user_id": newUserID, "transfer_status": "approved", "transferred_to": newUserID}).Error
 }
+
+func (r *ticketRepository) FindByOrderNo(orderNo string) (*db.Ticket, error) {
+	var ticket db.Ticket
+	if err := r.db.Where("order_no = ?", orderNo).First(&ticket).Error; err != nil {
+		return nil, err
+	}
+	return &ticket, nil
+}
+

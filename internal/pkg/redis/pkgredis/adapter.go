@@ -20,70 +20,98 @@ func (r *RedisClientWrapper) Client() *redis.Client {
 	return r.client
 }
 
-// 秒杀库存扣减 Lua 脚本
+// 秒杀库存扣减 Lua 脚本（支持动态购买数量与每人限购配额）
 var seckillDeductScript = redis.NewScript(`
 	local stock_key = KEYS[1]
 	local bought_key = KEYS[2]
 	local product_id = ARGV[1]
 	local user_id = ARGV[2]
+	local quantity = tonumber(ARGV[3]) or 1
+	local max_per_user = tonumber(ARGV[4]) or 1
 
-	-- 检查库存
-	local stock = tonumber(redis.call('HGET', stock_key, product_id))
-	if stock == nil or stock <= 0 then
-		return -1
-	end
-
-	-- 检查是否已购买
-	if redis.call('SISMEMBER', bought_key, user_id) == 1 then
+	-- 检查当前用户已购数量（使用 Hash: user_id -> count）
+	local current_bought = tonumber(redis.call('HGET', bought_key, user_id)) or 0
+	if (current_bought + quantity) > max_per_user then
 		return -2
 	end
 
+	-- 检查库存
+	local stock = tonumber(redis.call('HGET', stock_key, product_id))
+	if stock == nil or stock < quantity then
+		return -1
+	end
+
 	-- 扣减库存
-	redis.call('HINCRBY', stock_key, product_id, -1)
-	-- 记录已购买
-	redis.call('SADD', bought_key, user_id)
+	redis.call('HINCRBY', stock_key, product_id, -quantity)
+	-- 累加用户已购数量
+	redis.call('HINCRBY', bought_key, user_id, quantity)
 
 	return 1
 `)
 
-// 秒杀库存回滚 Lua 脚本
+// 秒杀库存回滚 Lua 脚本（支持动态返还数量与购买记录扣减）
 var seckillRollbackScript = redis.NewScript(`
 	local stock_key = KEYS[1]
 	local bought_key = KEYS[2]
 	local product_id = ARGV[1]
 	local user_id = ARGV[2]
+	local quantity = tonumber(ARGV[3]) or 1
 
 	-- 回滚库存
-	redis.call('HINCRBY', stock_key, product_id, 1)
-	-- 移除购买记录
-	redis.call('SREM', bought_key, user_id)
+	redis.call('HINCRBY', stock_key, product_id, quantity)
+	-- 减少用户购买记录
+	local current_bought = tonumber(redis.call('HGET', bought_key, user_id)) or 0
+	if current_bought <= quantity then
+		redis.call('HDEL', bought_key, user_id)
+	else
+		redis.call('HINCRBY', bought_key, user_id, -quantity)
+	end
 
 	return 1
 `)
 
-// SeckillDeduct 秒杀库存预扣（原子操作）
-// 使用 hash tag {activityID} 确保 stock 和 bought key 路由到同一 slot（Redis Cluster 兼容）
-func (r *RedisClientWrapper) SeckillDeduct(ctx context.Context, activityID, productID, userID string) (int64, error) {
+// SeckillDeductWithQuantity 秒杀库存预扣（原子操作，支持购买数量与限购）
+func (r *RedisClientWrapper) SeckillDeductWithQuantity(ctx context.Context, activityID, productID, userID string, quantity, maxPerUser int) (int64, error) {
+	if quantity <= 0 {
+		quantity = 1
+	}
+	if maxPerUser <= 0 {
+		maxPerUser = 1
+	}
 	result, err := seckillDeductScript.Run(ctx, r.client,
 		[]string{
 			"seckill:{" + activityID + "}:stock",
 			"seckill:{" + activityID + "}:bought",
 		},
-		productID, userID,
+		productID, userID, quantity, maxPerUser,
 	).Int64()
 	return result, err
 }
 
-// SeckillRollback 秒杀库存回滚
-func (r *RedisClientWrapper) SeckillRollback(ctx context.Context, activityID, productID, userID string) error {
+// SeckillDeduct 秒杀库存预扣（默认数量1，限购1）
+// 使用 hash tag {activityID} 确保 stock 和 bought key 路由到同一 slot（Redis Cluster 兼容）
+func (r *RedisClientWrapper) SeckillDeduct(ctx context.Context, activityID, productID, userID string) (int64, error) {
+	return r.SeckillDeductWithQuantity(ctx, activityID, productID, userID, 1, 1)
+}
+
+// SeckillRollbackWithQuantity 秒杀库存回滚（支持返还数量）
+func (r *RedisClientWrapper) SeckillRollbackWithQuantity(ctx context.Context, activityID, productID, userID string, quantity int) error {
+	if quantity <= 0 {
+		quantity = 1
+	}
 	_, err := seckillRollbackScript.Run(ctx, r.client,
 		[]string{
 			"seckill:{" + activityID + "}:stock",
 			"seckill:{" + activityID + "}:bought",
 		},
-		productID, userID,
+		productID, userID, quantity,
 	).Result()
 	return err
+}
+
+// SeckillRollback 秒杀库存回滚（默认数量1）
+func (r *RedisClientWrapper) SeckillRollback(ctx context.Context, activityID, productID, userID string) error {
+	return r.SeckillRollbackWithQuantity(ctx, activityID, productID, userID, 1)
 }
 
 // InitSeckillStock 初始化秒杀库存

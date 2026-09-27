@@ -16,6 +16,7 @@ type TicketTypeRepository interface {
 	Update(tt *db.TicketType) error
 	Delete(id uint) error
 	UpdateStock(id uint, quantity int) error
+	AddStock(id uint, quantity int) error
 	AtomicDeductStock(id uint, quantity int) error
 }
 
@@ -65,6 +66,10 @@ func (r *ticketTypeRepository) Delete(id uint) error {
 
 func (r *ticketTypeRepository) UpdateStock(id uint, quantity int) error {
 	return r.db.Model(&db.TicketType{}).Where("id = ?", id).Update("stock", gorm.Expr("stock - ?", quantity)).Error
+}
+
+func (r *ticketTypeRepository) AddStock(id uint, quantity int) error {
+	return r.db.Model(&db.TicketType{}).Where("id = ?", id).Update("stock", gorm.Expr("stock + ?", quantity)).Error
 }
 
 func (r *ticketTypeRepository) AtomicDeductStock(id uint, quantity int) error {

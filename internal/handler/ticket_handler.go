@@ -173,3 +173,38 @@ func (h *TicketHandler) UseTicket(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"message": "使用成功"})
 }
+
+func (h *TicketHandler) GetTicketResult(c *gin.Context) {
+	orderNo := c.Param("order_no")
+	if orderNo == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的订单号"})
+		return
+	}
+
+	userModel, ok := getUser(c)
+	if !ok {
+		return
+	}
+
+	ticket, err := h.ticketService.GetTicketByOrderNo(userModel.ID, orderNo)
+	if err == nil && ticket != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"status":      ticket.Status,
+			"order_no":    ticket.OrderNo,
+			"ticket_id":   ticket.ID,
+			"ticket_name": ticket.TicketName,
+			"quantity":    ticket.Quantity,
+			"total_price": ticket.TotalPrice,
+			"created_at":  ticket.CreatedAt,
+			"message":     "购票成功",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":   "queued",
+		"order_no": orderNo,
+		"message":  "订单处理中，请稍候...",
+	})
+}
+

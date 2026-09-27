@@ -119,17 +119,22 @@ func (c *RedisStreamConsumer) processTicket(ctx context.Context, msg goredis.XMe
 	}
 
 	if err := c.ticketTypeRepo.AtomicDeductStock(ticketMsg.TicketTypeID, ticketMsg.Quantity); err != nil {
-		c.redis.SeckillRollback(ctx, fmt.Sprint(ticketMsg.EventID),
-			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID))
+		activityID := fmt.Sprintf("ticket:%d", ticketMsg.EventID)
+		if ticketMsg.ShowID > 0 {
+			activityID = fmt.Sprintf("ticket:%d:show:%d", ticketMsg.EventID, ticketMsg.ShowID)
+		}
+		_ = c.redis.SeckillRollbackWithQuantity(ctx, activityID,
+			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID), ticketMsg.Quantity)
 		// 删除幂等 key，允许重试
 		c.redis.Client().Del(ctx, idempotentKey)
-		c.sendResult(ticketMsg.UserID, 0, "failed", "库存不足", "", "")
+		c.sendResult(ticketMsg.UserID, 0, "failed", "库存不足", orderNo, "")
 		return
 	}
 
 	ticket := &db.Ticket{
 		UserID:       ticketMsg.UserID,
 		EventID:      ticketMsg.EventID,
+		ShowID:       ticketMsg.ShowID,
 		TicketTypeID: ticketMsg.TicketTypeID,
 		Quantity:     ticketMsg.Quantity,
 		TotalPrice:   float64(ticketMsg.Quantity) * ticketType.Price,
@@ -139,12 +144,16 @@ func (c *RedisStreamConsumer) processTicket(ctx context.Context, msg goredis.XMe
 
 	if err := c.ticketRepo.Create(ticket); err != nil {
 		log.Printf("[RedisMQ] Failed to create ticket: %v", err)
-		c.ticketTypeRepo.UpdateStock(ticketMsg.TicketTypeID, ticketMsg.Quantity)
-		c.redis.SeckillRollback(ctx, fmt.Sprint(ticketMsg.EventID),
-			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID))
+		_ = c.ticketTypeRepo.AddStock(ticketMsg.TicketTypeID, ticketMsg.Quantity)
+		activityID := fmt.Sprintf("ticket:%d", ticketMsg.EventID)
+		if ticketMsg.ShowID > 0 {
+			activityID = fmt.Sprintf("ticket:%d:show:%d", ticketMsg.EventID, ticketMsg.ShowID)
+		}
+		_ = c.redis.SeckillRollbackWithQuantity(ctx, activityID,
+			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID), ticketMsg.Quantity)
 		// 删除幂等 key，允许重试
 		c.redis.Client().Del(ctx, idempotentKey)
-		c.sendResult(ticketMsg.UserID, 0, "failed", "创建票务失败", "", "")
+		c.sendResult(ticketMsg.UserID, 0, "failed", "创建票务失败", orderNo, "")
 		return
 	}
 
@@ -171,5 +180,15 @@ func (c *RedisStreamConsumer) sendResult(userID uint, ticketID uint, status, mes
 		return
 	}
 
-	c.wsHub.SendToUser(fmt.Sprint(userID), data)
+	// 1. 缓存到 Redis 供前端短轮询兜底
+	if orderNo != "" && c.redis != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.redis.Client().Set(ctx, "ticket:result:"+orderNo, data, 30*time.Minute).Err()
+		cancel()
+	}
+
+	// 2. 通过 WebSocket 推送结果
+	if c.wsHub != nil {
+		c.wsHub.SendToUser(fmt.Sprint(userID), data)
+	}
 }

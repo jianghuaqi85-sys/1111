@@ -108,11 +108,14 @@ func (c *TicketConsumer) handleMessage(ctx context.Context, key, value []byte) e
 	if err := c.ticketTypeRepo.AtomicDeductStock(ticketMsg.TicketTypeID, ticketMsg.Quantity); err != nil {
 		// 回滚 Redis 库存
 		activityID := fmt.Sprintf("ticket:%d", ticketMsg.EventID)
-		c.redis.SeckillRollback(ctx, activityID,
-			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID))
+		if ticketMsg.ShowID > 0 {
+			activityID = fmt.Sprintf("ticket:%d:show:%d", ticketMsg.EventID, ticketMsg.ShowID)
+		}
+		_ = c.redis.SeckillRollbackWithQuantity(ctx, activityID,
+			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID), ticketMsg.Quantity)
 		// 删除幂等 key，允许重试
 		c.redis.Client().Del(ctx, idempotentKey)
-		c.sendResult(ticketMsg.UserID, 0, "failed", "库存不足", "", "")
+		c.sendResult(ticketMsg.UserID, 0, "failed", "库存不足", orderNo, "")
 		return nil // 库存不足不重试
 	}
 
@@ -120,6 +123,7 @@ func (c *TicketConsumer) handleMessage(ctx context.Context, key, value []byte) e
 	ticket := &db.Ticket{
 		UserID:       ticketMsg.UserID,
 		EventID:      ticketMsg.EventID,
+		ShowID:       ticketMsg.ShowID,
 		TicketTypeID: ticketMsg.TicketTypeID,
 		Quantity:     ticketMsg.Quantity,
 		TotalPrice:   float64(ticketMsg.Quantity) * ticketType.Price,
@@ -128,15 +132,18 @@ func (c *TicketConsumer) handleMessage(ctx context.Context, key, value []byte) e
 	}
 
 	if err := c.ticketRepo.Create(ticket); err != nil {
-		// 回滚数据库库存
-		c.ticketTypeRepo.UpdateStock(ticketMsg.TicketTypeID, ticketMsg.Quantity)
+		// 回滚数据库库存（原子增加加回库存，修复双重扣减Bug！）
+		_ = c.ticketTypeRepo.AddStock(ticketMsg.TicketTypeID, ticketMsg.Quantity)
 		// 回滚 Redis 库存
 		activityID := fmt.Sprintf("ticket:%d", ticketMsg.EventID)
-		c.redis.SeckillRollback(ctx, activityID,
-			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID))
+		if ticketMsg.ShowID > 0 {
+			activityID = fmt.Sprintf("ticket:%d:show:%d", ticketMsg.EventID, ticketMsg.ShowID)
+		}
+		_ = c.redis.SeckillRollbackWithQuantity(ctx, activityID,
+			fmt.Sprint(ticketMsg.TicketTypeID), fmt.Sprint(ticketMsg.UserID), ticketMsg.Quantity)
 		// 删除幂等 key，允许重试
 		c.redis.Client().Del(ctx, idempotentKey)
-		c.sendResult(ticketMsg.UserID, 0, "failed", "创建票务失败", "", "")
+		c.sendResult(ticketMsg.UserID, 0, "failed", "创建票务失败", orderNo, "")
 		return err // DB 故障，重试
 	}
 
@@ -151,7 +158,7 @@ func (c *TicketConsumer) handleMessage(ctx context.Context, key, value []byte) e
 	return nil
 }
 
-// sendResult 通过 WebSocket 推送结果给用户
+// sendResult 通过 WebSocket 推送结果给用户并缓存至 Redis 兜底
 func (c *TicketConsumer) sendResult(userID uint, ticketID uint, status, message, orderNo, ticketType string) {
 	result := ws.WSMessage{
 		Type: "ticket_result",
@@ -171,7 +178,17 @@ func (c *TicketConsumer) sendResult(userID uint, ticketID uint, status, message,
 		return
 	}
 
-	c.wsHub.SendToUser(fmt.Sprint(userID), data)
+	// 1. 缓存到 Redis 供前端短轮询兜底（防 WebSocket 丢包）
+	if orderNo != "" && c.redis != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.redis.Client().Set(ctx, "ticket:result:"+orderNo, data, 30*time.Minute).Err()
+		cancel()
+	}
+
+	// 2. 通过 WebSocket 推送结果
+	if c.wsHub != nil {
+		c.wsHub.SendToUser(fmt.Sprint(userID), data)
+	}
 }
 
 // generateOrderNo 生成订单号（使用 Sonyflake，降级为 rand）

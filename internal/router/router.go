@@ -245,6 +245,8 @@ func NewRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *
 		ticketsNoLimit := api.Group("/tickets")
 		{
 			ticketsNoLimit.GET("", ticketHandler.GetMyTickets)
+			ticketsNoLimit.GET("/result/:order_no", ticketHandler.GetTicketResult)
+			ticketsNoLimit.GET("/order/:order_no", ticketHandler.GetTicketResult)
 			ticketsNoLimit.GET("/:id", ticketHandler.GetTicketDetail)
 			ticketsNoLimit.POST("/:id/pay", ticketHandler.PayTicket)
 			ticketsNoLimit.POST("/:id/cancel", ticketHandler.CancelTicket)

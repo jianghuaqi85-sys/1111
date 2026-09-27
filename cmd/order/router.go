@@ -10,8 +10,11 @@ import (
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 
+	"order-system/internal/gateway"
 	"order-system/internal/handler"
 	"order-system/internal/middleware"
+	"order-system/internal/mq"
+	"order-system/internal/pkg/cache"
 	"order-system/internal/pkg/constants"
 	"order-system/internal/pkg/redis/pkgredis"
 	"order-system/internal/pkg/ws"
@@ -19,7 +22,7 @@ import (
 	"order-system/internal/service"
 )
 
-func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *redis.Client, allowOrigins []string) *gin.Engine {
+func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *redis.Client, allowOrigins []string, kafkaBrokers []string, kafkaEnabled bool, wsEnabled bool, instanceID string) *gin.Engine {
 	r := gin.New()
 
 	r.Use(middleware.RecoveryMiddleware())
@@ -43,10 +46,56 @@ func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisCli
 	ticketRepo := repository.NewTicketRepository(db)
 	redisWrapper := pkgredis.NewClientFromRaw(redisClient)
 
+	// 本地缓存
+	localCache, err := cache.NewLocalCache(100_000, 64<<20)
+	if err != nil {
+		log.Printf("[Order] Failed to create local cache: %v", err)
+	}
+
 	// === WebSocket Hub ===
 	hub := ws.NewHub(jwtSecret, redisClient)
 	if len(allowOrigins) > 0 {
 		hub.SetAllowedOrigins(allowOrigins)
+	}
+
+	// === 跨实例分布式 WebSocket 路由器（使消费者可通过 Redis PubSub 推送至其他网关实例）===
+	if wsEnabled || redisClient != nil {
+		if instanceID == "" {
+			instanceID = "order-" + time.Now().Format("20060102150405")
+		}
+		wsRouter := gateway.NewWsRouter(redisClient, instanceID)
+		wsRouter.SetDeliveryFuncs(
+			func(userID string, message []byte) {
+				hub.SendToUserLocal(userID, message)
+			},
+			func(roomID string, message []byte) {
+				hub.BroadcastToRoomLocal(roomID, message)
+			},
+			func(message []byte) {
+				hub.BroadcastToAllLocal(message)
+			},
+		)
+		hub.SetWsRouter(wsRouter)
+		wsRouter.Start()
+		log.Printf("[Order] Cross-instance WebSocket router enabled, instance=%s", instanceID)
+	}
+
+	// === 核心消息队列消费者（异步落库与订单生成中心）===
+	if kafkaEnabled && len(kafkaBrokers) > 0 {
+		log.Printf("[Order] Starting Kafka ticket consumer: brokers=%v", kafkaBrokers)
+		kafkaConsumer, err := mq.NewTicketConsumer(kafkaBrokers, db, hub, redisWrapper, localCache)
+		if err != nil {
+			log.Printf("[Order] Failed to create Kafka consumer: %v, falling back to Redis Stream", err)
+			kafkaEnabled = false
+		} else {
+			go kafkaConsumer.Start(ctx)
+		}
+	}
+
+	if !kafkaEnabled {
+		log.Printf("[Order] Starting Redis Stream ticket consumer")
+		redisConsumer := mq.NewRedisStreamConsumer(redisWrapper, db, hub)
+		go redisConsumer.Start(ctx)
 	}
 
 	// === 服务层 ===
@@ -107,6 +156,8 @@ func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisCli
 		tickets := api.Group("/tickets")
 		{
 			tickets.GET("", ticketHandler.GetMyTickets)
+			tickets.GET("/result/:order_no", ticketHandler.GetTicketResult)
+			tickets.GET("/order/:order_no", ticketHandler.GetTicketResult)
 			tickets.GET("/:id", ticketHandler.GetTicketDetail)
 			tickets.POST("/:id/pay", ticketHandler.PayTicket)
 			tickets.POST("/:id/cancel", ticketHandler.CancelTicket)
