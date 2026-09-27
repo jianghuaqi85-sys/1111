@@ -215,3 +215,12 @@ func (r *RedisClient) Expire(ctx context.Context, key string, expiration time.Du
 	return r.client.Expire(ctx, key, expiration).Err()
 }
 
+// NewLock 创建轻量级分布式锁
+func (r *RedisClient) NewLock(key string, ttl time.Duration) *DistributedLock {
+	if r.isCluster {
+		return NewDistributedLock(r.clusterClient, key, ttl)
+	}
+	return NewDistributedLock(r.client, key, ttl)
+}
+
+

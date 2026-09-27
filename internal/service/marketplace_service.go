@@ -1,21 +1,26 @@
 package service
 
 import (
+	"context"
 	"fmt"
+	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"order-system/internal/pkg/db"
+	"order-system/internal/pkg/redis/pkgredis"
 	"order-system/internal/repository"
 )
 
 type MarketplaceService struct {
-	db            *gorm.DB
-	listingRepo   repository.MarketplaceRepository
-	ticketRepo    repository.TicketRepository
+	db             *gorm.DB
+	redis          *pkgredis.RedisClientWrapper
+	listingRepo    repository.MarketplaceRepository
+	ticketRepo     repository.TicketRepository
 	ticketTypeRepo repository.TicketTypeRepository
-	userRepo      repository.UserRepository
-	eventRepo     repository.EventRepository
+	userRepo       repository.UserRepository
+	eventRepo      repository.EventRepository
 }
 
 func NewMarketplaceService(
@@ -27,13 +32,18 @@ func NewMarketplaceService(
 	eventRepo repository.EventRepository,
 ) *MarketplaceService {
 	return &MarketplaceService{
-		db:            db,
-		listingRepo:   listingRepo,
-		ticketRepo:    ticketRepo,
+		db:             db,
+		listingRepo:    listingRepo,
+		ticketRepo:     ticketRepo,
 		ticketTypeRepo: ticketTypeRepo,
-		userRepo:      userRepo,
-		eventRepo:     eventRepo,
+		userRepo:       userRepo,
+		eventRepo:      eventRepo,
 	}
+}
+
+func (s *MarketplaceService) SetRedis(redis *pkgredis.RedisClientWrapper) *MarketplaceService {
+	s.redis = redis
+	return s
 }
 
 type CreateListingInput struct {
@@ -58,6 +68,18 @@ type ListingOutput struct {
 }
 
 func (s *MarketplaceService) CreateListing(userID uint, input CreateListingInput) (*db.MarketplaceListing, error) {
+	// 应用层 Redis 分布式排他锁（防止对同一张票并发挂牌）
+	if s.redis != nil {
+		lock := s.redis.NewLock(fmt.Sprintf("lock:ticket_listing:%d", input.TicketID), 5*time.Second)
+		acquired, err := lock.TryLock(context.Background())
+		if err == nil && !acquired {
+			return nil, fmt.Errorf("该票务正在处理挂牌中，请勿重复操作")
+		}
+		if acquired {
+			defer func() { _ = lock.Unlock(context.Background()) }()
+		}
+	}
+
 	ticket, err := s.ticketRepo.FindByID(input.TicketID)
 	if err != nil || ticket == nil {
 		return nil, fmt.Errorf("票务不存在")
@@ -96,11 +118,23 @@ func (s *MarketplaceService) CreateListing(userID uint, input CreateListingInput
 }
 
 func (s *MarketplaceService) BuyListing(buyerID, listingID uint) error {
-	// 使用事务 + SELECT FOR UPDATE 防止并发购买同一张票
+	// 1. 应用层 Redis 分布式排他锁（前置拦截 90% 并发击穿，保护数据库连接池）
+	if s.redis != nil {
+		lock := s.redis.NewLock(fmt.Sprintf("lock:listing:%d", listingID), 5*time.Second)
+		acquired, err := lock.TryLock(context.Background())
+		if err == nil && !acquired {
+			return fmt.Errorf("该商品正在被其他用户抢购中，请稍后再试")
+		}
+		if acquired {
+			defer func() { _ = lock.Unlock(context.Background()) }()
+		}
+	}
+
+	// 2. 数据库事务 + GORM v2 真实行级排他锁 + CAS 状态机防御
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		// 行锁查询，防止并发竞态
+		// GORM v2 官方标准排他行级锁 (FOR UPDATE)
 		var listing db.MarketplaceListing
-		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", listingID).First(&listing).Error; err != nil {
 			return fmt.Errorf("商品不存在")
 		}
@@ -113,9 +147,9 @@ func (s *MarketplaceService) BuyListing(buyerID, listingID uint) error {
 			return fmt.Errorf("不能购买自己的票")
 		}
 
-		// 行锁查询票务
+		// GORM v2 行锁查询票据
 		var ticket db.Ticket
-		if err := tx.Set("gorm:query_option", "FOR UPDATE").
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", listing.TicketID).First(&ticket).Error; err != nil {
 			return fmt.Errorf("票务不存在")
 		}
@@ -124,23 +158,33 @@ func (s *MarketplaceService) BuyListing(buyerID, listingID uint) error {
 			return fmt.Errorf("票务信息不一致")
 		}
 
-		// 转移票务所有权
-		if err := tx.Model(&db.Ticket{}).Where("id = ?", ticket.ID).
+		// CAS 状态机断言更新市场商品记录（要求当前 status 必须仍为 'active'）
+		resListing := tx.Model(&db.MarketplaceListing{}).
+			Where("id = ? AND status = 'active'", listing.ID).
+			Updates(map[string]interface{}{
+				"status":   "sold",
+				"buyer_id": buyerID,
+			})
+		if resListing.Error != nil {
+			return fmt.Errorf("更新市场记录失败: %w", resListing.Error)
+		}
+		if resListing.RowsAffected == 0 {
+			return fmt.Errorf("商品已被他人购买或已下架")
+		}
+
+		// CAS 更新票务所有权（要求当前 user_id 必须仍为 SellerID）
+		resTicket := tx.Model(&db.Ticket{}).
+			Where("id = ? AND user_id = ?", ticket.ID, listing.SellerID).
 			Updates(map[string]interface{}{
 				"user_id":         buyerID,
 				"transfer_status": "approved",
 				"transferred_to":  buyerID,
-			}).Error; err != nil {
-			return fmt.Errorf("转移票务失败: %w", err)
+			})
+		if resTicket.Error != nil {
+			return fmt.Errorf("转移票务失败: %w", resTicket.Error)
 		}
-
-		// 更新市场记录
-		if err := tx.Model(&db.MarketplaceListing{}).Where("id = ?", listing.ID).
-			Updates(map[string]interface{}{
-				"status":   "sold",
-				"buyer_id": buyerID,
-			}).Error; err != nil {
-			return fmt.Errorf("更新市场记录失败: %w", err)
+		if resTicket.RowsAffected == 0 {
+			return fmt.Errorf("票务所有权已发生变更，交易中止")
 		}
 
 		return nil
@@ -148,21 +192,16 @@ func (s *MarketplaceService) BuyListing(buyerID, listingID uint) error {
 }
 
 func (s *MarketplaceService) CancelListing(userID, listingID uint) error {
-	listing, err := s.listingRepo.FindByID(listingID)
-	if err != nil || listing == nil {
-		return fmt.Errorf("商品不存在")
+	res := s.db.Model(&db.MarketplaceListing{}).
+		Where("id = ? AND seller_id = ? AND status = 'active'", listingID, userID).
+		Update("status", "cancelled")
+	if res.Error != nil {
+		return fmt.Errorf("取消失败: %w", res.Error)
 	}
-
-	if listing.SellerID != userID {
-		return fmt.Errorf("无权取消此商品")
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("商品不存在、无权操作或已处于非在售状态")
 	}
-
-	if listing.Status != "active" {
-		return fmt.Errorf("该商品已下架或已售出")
-	}
-
-	listing.Status = "cancelled"
-	return s.listingRepo.Update(listing)
+	return nil
 }
 
 func (s *MarketplaceService) GetListing(id uint) (*ListingOutput, error) {

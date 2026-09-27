@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	appredis "order-system/internal/pkg/redis"
 )
 
 // RedisClientWrapper 包装原生 redis.Client
@@ -18,6 +20,14 @@ func NewClientFromRaw(client *redis.Client) *RedisClientWrapper {
 
 func (r *RedisClientWrapper) Client() *redis.Client {
 	return r.client
+}
+
+// NewLock 创建轻量级分布式锁
+func (r *RedisClientWrapper) NewLock(key string, ttl time.Duration) *appredis.DistributedLock {
+	if r == nil || r.client == nil {
+		return appredis.NewDistributedLock(nil, key, ttl)
+	}
+	return appredis.NewDistributedLock(r.client, key, ttl)
 }
 
 // 秒杀库存扣减 Lua 脚本（支持动态购买数量与每人限购配额）

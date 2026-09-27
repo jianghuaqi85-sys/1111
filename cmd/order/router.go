@@ -118,12 +118,12 @@ func NewOrderRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisCli
 
 	// 票务转让服务
 	transferRepo := repository.NewTicketTransferRepository(db)
-	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo)
+	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo).SetDB(db).SetRedis(redisWrapper)
 	transferHandler := handler.NewTicketTransferHandler(transferService)
 
 	// 二手市场服务
 	marketplaceRepo := repository.NewMarketplaceRepository(db)
-	marketplaceService := service.NewMarketplaceService(db, marketplaceRepo, ticketRepo, ticketTypeRepo, userRepo, eventRepo)
+	marketplaceService := service.NewMarketplaceService(db, marketplaceRepo, ticketRepo, ticketTypeRepo, userRepo, eventRepo).SetRedis(redisWrapper)
 	marketplaceHandler := handler.NewMarketplaceHandler(marketplaceService)
 
 	// 促销码服务

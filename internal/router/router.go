@@ -169,7 +169,7 @@ func NewRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *
 
 	// === 票务转让服务 ===
 	transferRepo := repository.NewTicketTransferRepository(db)
-	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo)
+	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo).SetDB(db).SetRedis(redisWrapper)
 	transferHandler := handler.NewTicketTransferHandler(transferService)
 
 	// === 场次服务 ===
@@ -179,7 +179,7 @@ func NewRouter(ctx context.Context, db *gorm.DB, jwtSecret string, redisClient *
 
 	// === 二手市场服务 ===
 	marketplaceRepo := repository.NewMarketplaceRepository(db)
-	marketplaceService := service.NewMarketplaceService(db, marketplaceRepo, ticketRepo, ticketTypeRepo, userRepo, eventRepo)
+	marketplaceService := service.NewMarketplaceService(db, marketplaceRepo, ticketRepo, ticketTypeRepo, userRepo, eventRepo).SetRedis(redisWrapper)
 	marketplaceHandler := handler.NewMarketplaceHandler(marketplaceService)
 
 	// ========== 路由注册 ==========

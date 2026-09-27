@@ -61,7 +61,7 @@ func NewAdminRouter(db *gorm.DB, jwtSecret string, redisClient *redis.Client, al
 
 	// 票务转让服务
 	transferRepo := repository.NewTicketTransferRepository(db)
-	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo)
+	transferService := service.NewTicketTransferService(ticketRepo, transferRepo, userRepo).SetDB(db).SetRedis(redisWrapper)
 	transferHandler := handler.NewTicketTransferHandler(transferService)
 
 	// 场次服务
