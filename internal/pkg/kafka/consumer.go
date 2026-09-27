@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // MessageHandler 消息处理函数类型
@@ -120,16 +123,32 @@ func (c *Consumer) Start(ctx context.Context) {
 	}
 }
 
-// processRecord 处理单条消息，带重试和死信队列
+// processRecord 处理单条消息，带分布式链路追踪、重试和死信队列
 func (c *Consumer) processRecord(ctx context.Context, record *kgo.Record) {
+	// 从单条 Record Header 提取独立分布式链路上下文，彻底杜绝批次污染
+	carrier := KafkaHeaderCarrier(record.Headers)
+	recordCtx := otel.GetTextMapPropagator().Extract(ctx, &carrier)
+
+	tracer := otel.Tracer("kafka-consumer")
+	recordCtx, span := tracer.Start(recordCtx, "kafka.consume "+record.Topic,
+		trace.WithAttributes(
+			attribute.String("messaging.system", "kafka"),
+			attribute.String("messaging.destination", record.Topic),
+			attribute.Int64("messaging.kafka.offset", record.Offset),
+			attribute.Int("messaging.kafka.partition", int(record.Partition)),
+		),
+	)
+	defer span.End()
+
 	retryCount := getRetryCount(record)
 
 	for i := retryCount; i < c.maxRetries; i++ {
-		err := c.handler(ctx, record.Key, record.Value)
+		err := c.handler(recordCtx, record.Key, record.Value)
 		if err == nil {
 			return // 处理成功
 		}
 
+		span.RecordError(err)
 		log.Printf("[Kafka] Handler error (attempt %d/%d): %v", i+1, c.maxRetries, err)
 		time.Sleep(time.Duration(i+1) * 100 * time.Millisecond) // 简单退避
 	}
@@ -137,18 +156,13 @@ func (c *Consumer) processRecord(ctx context.Context, record *kgo.Record) {
 	// 超过最大重试次数，发送到死信队列
 	if c.dlqProducer != nil {
 		log.Printf("[Kafka] Message sent to DLQ: topic=%s offset=%d", c.topic, record.Offset)
-		dlqRecord := &kgo.Record{
-			Topic: c.dlqTopic,
-			Key:   record.Key,
-			Value: record.Value,
-			Headers: []kgo.RecordHeader{
-				{Key: "original-topic", Value: []byte(record.Topic)},
-				{Key: "original-offset", Value: []byte(fmt.Sprintf("%d", record.Offset))},
-				{Key: "retry-count", Value: []byte(fmt.Sprintf("%d", c.maxRetries))},
-				{Key: "error-time", Value: []byte(time.Now().Format(time.RFC3339))},
-			},
+		dlqHeaders := []kgo.RecordHeader{
+			{Key: "original-topic", Value: []byte(record.Topic)},
+			{Key: "original-offset", Value: []byte(fmt.Sprintf("%d", record.Offset))},
+			{Key: "retry-count", Value: []byte(fmt.Sprintf("%d", c.maxRetries))},
+			{Key: "error-time", Value: []byte(time.Now().Format(time.RFC3339))},
 		}
-		if err := c.dlqProducer.ProduceSync(ctx, dlqRecord.Key, dlqRecord.Value); err != nil {
+		if err := c.dlqProducer.ProduceSyncWithHeaders(recordCtx, record.Key, record.Value, dlqHeaders); err != nil {
 			log.Printf("[Kafka] Failed to send to DLQ: %v", err)
 		}
 	} else {

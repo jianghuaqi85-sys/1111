@@ -1,0 +1,253 @@
+version: '3.8'
+
+# 完整微服务编排拓扑 (API 网关 + 独立微服务集群 + 消息总线 + 观测性)
+# 启动命令: docker-compose -f docker-compose.microservices.yml up -d
+
+services:
+  # 统一 API 边缘网关 (BFF / Reverse Proxy)
+  api-gateway:
+    build: .
+    entrypoint: ["/app/api"]
+    ports:
+      - "8080:8080"
+    environment:
+      - APP_ENV=production
+      - APP_PORT=8080
+      - LOG_LEVEL=info
+      - JWT_SECRET=${JWT_SECRET:-ticket_system_super_secret_jwt_key_2026}
+      - JWT_EXPIRE=86400
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - SERVICES_SECKILL_URL=http://seckill:8081
+      - SERVICES_ORDER_URL=http://order:8082
+      - SERVICES_ADMIN_URL=http://admin:8083
+      - SERVICES_WS_GATEWAY_URL=http://ws-gateway:8084
+      - OTEL_EXPORTER_TYPE=otlp
+      - OTEL_ENDPOINT=jaeger:4317
+      - OTEL_SERVICE_NAME=api-gateway
+    depends_on:
+      seckill:
+        condition: service_started
+      order:
+        condition: service_started
+      admin:
+        condition: service_started
+      ws-gateway:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 秒杀独立微服务 (极速削峰、排队与前置校验)
+  seckill:
+    build: .
+    entrypoint: ["/app/seckill"]
+    expose:
+      - "8081"
+    environment:
+      - APP_ENV=production
+      - APP_PORT=8081
+      - LOG_LEVEL=info
+      - DB_HOST=pgbouncer
+      - DB_PORT=5432
+      - DB_USER=${DB_USER:-postgres}
+      - DB_PASSWORD=${DB_PASSWORD:-postgres_password_2026}
+      - DB_NAME=order_system
+      - DB_SSLMODE=disable
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-ticket_system_super_secret_jwt_key_2026}
+      - KAFKA_ENABLED=true
+      - KAFKA_BROKERS=kafka:9092
+      - OTEL_EXPORTER_TYPE=otlp
+      - OTEL_ENDPOINT=jaeger:4317
+      - OTEL_SERVICE_NAME=seckill-service
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 订单与出票履约独立微服务 (消息费降级、事务处理与状态机管理)
+  order:
+    build: .
+    entrypoint: ["/app/order"]
+    expose:
+      - "8082"
+    environment:
+      - APP_ENV=production
+      - APP_PORT=8082
+      - LOG_LEVEL=info
+      - DB_HOST=pgbouncer
+      - DB_PORT=5432
+      - DB_USER=${DB_USER:-postgres}
+      - DB_PASSWORD=${DB_PASSWORD:-postgres_password_2026}
+      - DB_NAME=order_system
+      - DB_SSLMODE=disable
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-ticket_system_super_secret_jwt_key_2026}
+      - KAFKA_ENABLED=true
+      - KAFKA_BROKERS=kafka:9092
+      - OTEL_EXPORTER_TYPE=otlp
+      - OTEL_ENDPOINT=jaeger:4317
+      - OTEL_SERVICE_NAME=order-service
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 运营管理微服务 (后台报表、数据导出与大促配置)
+  admin:
+    build: .
+    entrypoint: ["/app/admin"]
+    expose:
+      - "8083"
+    environment:
+      - APP_ENV=production
+      - APP_PORT=8083
+      - LOG_LEVEL=info
+      - DB_HOST=pgbouncer
+      - DB_PORT=5432
+      - DB_USER=${DB_USER:-postgres}
+      - DB_PASSWORD=${DB_PASSWORD:-postgres_password_2026}
+      - DB_NAME=order_system
+      - DB_SSLMODE=disable
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-ticket_system_super_secret_jwt_key_2026}
+      - OTEL_EXPORTER_TYPE=otlp
+      - OTEL_ENDPOINT=jaeger:4317
+      - OTEL_SERVICE_NAME=admin-service
+    depends_on:
+      pgbouncer:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # WebSocket 实时推送微服务 (排队进度、出票结果与行情推送)
+  ws-gateway:
+    build: .
+    entrypoint: ["/app/ws-gateway"]
+    expose:
+      - "8084"
+    environment:
+      - APP_ENV=production
+      - APP_PORT=8084
+      - LOG_LEVEL=info
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - JWT_SECRET=${JWT_SECRET:-ticket_system_super_secret_jwt_key_2026}
+      - OTEL_EXPORTER_TYPE=otlp
+      - OTEL_ENDPOINT=jaeger:4317
+      - OTEL_SERVICE_NAME=ws-gateway-service
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # PostgreSQL 主数据库
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_USER=${DB_USER:-postgres}
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-postgres_password_2026}
+      - POSTGRES_DB=order_system
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # PgBouncer 连接池管理器
+  pgbouncer:
+    image: edoburu/pgbouncer:1.23.1
+    environment:
+      - DATABASE_URL=postgres://${DB_USER:-postgres}:${DB_PASSWORD:-postgres_password_2026}@postgres:5432/order_system
+      - POOL_MODE=transaction
+      - MAX_CLIENT_CONN=500
+      - DEFAULT_POOL_SIZE=30
+      - MIN_POOL_SIZE=10
+      - RESERVE_POOL_SIZE=5
+      - SERVER_IDLE_TIMEOUT=60
+      - CLIENT_IDLE_TIMEOUT=0
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Redis 缓存与原子排队
+  redis:
+    image: redis:7-alpine
+    command: redis-server ${REDIS_PASSWORD:+--requirepass ${REDIS_PASSWORD}}
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "${REDIS_PASSWORD:+-a ${REDIS_PASSWORD}}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Kafka (KRaft 模式)
+  kafka:
+    image: bitnami/kafka:3.7
+    ports:
+      - "9092:9092"
+      - "9094:9094"
+    environment:
+      - KAFKA_CFG_NODE_ID=1
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      - KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_CFG_NUM_PARTITIONS=12
+      - KAFKA_CFG_DEFAULT_REPLICATION_FACTOR=1
+      - KAFKA_CFG_LOG_RETENTION_HOURS=168
+      - KAFKA_CFG_LOG_SEGMENT_BYTES=1073741824
+      - KAFKA_CFG_MESSAGE_MAX_BYTES=10485760
+    volumes:
+      - kafka_data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # Jaeger 分布式追踪系统
+  jaeger:
+    image: jaegertracing/all-in-one:1.53
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:

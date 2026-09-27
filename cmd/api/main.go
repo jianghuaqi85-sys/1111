@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	"order-system/internal/config"
+	"order-system/internal/gateway"
 	"order-system/internal/pkg/db"
 	"order-system/internal/pkg/logger"
 	"order-system/internal/pkg/otel"
@@ -72,7 +73,7 @@ func main() {
 	g, ctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
-		return startHTTPServer(ctx, database, cfg.AppPort, cfg.JWT.Secret, redisClient.Client(), cfg.AllowOrigins, cfg.Kafka.Brokers, cfg.Kafka.Enabled, cfg.WsGateway.Enabled, cfg.WsGateway.InstanceID)
+		return startHTTPServer(ctx, cfg, database, cfg.AppPort, cfg.JWT.Secret, redisClient.Client(), cfg.AllowOrigins, cfg.Kafka.Brokers, cfg.Kafka.Enabled, cfg.WsGateway.Enabled, cfg.WsGateway.InstanceID)
 	})
 
 	sigChan := make(chan os.Signal, 1)
@@ -96,12 +97,19 @@ func main() {
 	logger.Info("All services stopped gracefully")
 }
 
-func startHTTPServer(ctx context.Context, database *gorm.DB, port int, jwtSecret string, redisClient *goredis.Client, allowOrigins []string, kafkaBrokers []string, kafkaEnabled bool, wsEnabled bool, instanceID string) error {
-	r := router.NewRouter(ctx, database, jwtSecret, redisClient, allowOrigins, kafkaBrokers, kafkaEnabled, wsEnabled, instanceID)
+func startHTTPServer(ctx context.Context, cfg *config.Config, database *gorm.DB, port int, jwtSecret string, redisClient *goredis.Client, allowOrigins []string, kafkaBrokers []string, kafkaEnabled bool, wsEnabled bool, instanceID string) error {
+	var handler http.Handler
+	if cfg.IsProxyGatewayMode() {
+		logger.Info("Starting API Gateway in Reverse Proxy / BFF mode")
+		handler = gateway.NewProxyRouter(cfg, redisClient)
+	} else {
+		logger.Info("Starting in Monolith router mode")
+		handler = router.NewRouter(ctx, database, jwtSecret, redisClient, allowOrigins, kafkaBrokers, kafkaEnabled, wsEnabled, instanceID)
+	}
 
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%d", port),
-		Handler:      r,
+		Handler:      handler,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}

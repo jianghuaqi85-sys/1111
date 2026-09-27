@@ -7,12 +7,19 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+
+	"order-system/internal/pkg/logger"
 )
 
 func OpenTelemetry() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 从 HTTP Header 提取分布式链路上下文 (W3C traceparent)
+		propagator := otel.GetTextMapPropagator()
+		ctx := propagator.Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+
 		tracer := otel.Tracer("gin-tracer")
-		ctx, span := tracer.Start(c.Request.Context(),
+		ctx, span := tracer.Start(ctx,
 			fmt.Sprintf("%s %s", c.Request.Method, c.Request.URL.Path))
 		defer span.End()
 
@@ -50,6 +57,7 @@ func RecoveryMiddleware() gin.HandlerFunc {
 				span.RecordError(fmt.Errorf("%v", r))
 				span.End()
 
+				logger.Error("[Recovery] Panic recovered", "panic", r)
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 			}
 		}()

@@ -4,10 +4,42 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
 )
+
+// KafkaHeaderCarrier 实现 OpenTelemetry propagation.TextMapCarrier 接口
+type KafkaHeaderCarrier []kgo.RecordHeader
+
+func (c *KafkaHeaderCarrier) Get(key string) string {
+	for _, h := range *c {
+		if strings.EqualFold(h.Key, key) {
+			return string(h.Value)
+		}
+	}
+	return ""
+}
+
+func (c *KafkaHeaderCarrier) Set(key, value string) {
+	for i, h := range *c {
+		if strings.EqualFold(h.Key, key) {
+			(*c)[i].Value = []byte(value)
+			return
+		}
+	}
+	*c = append(*c, kgo.RecordHeader{Key: key, Value: []byte(value)})
+}
+
+func (c *KafkaHeaderCarrier) Keys() []string {
+	keys := make([]string, len(*c))
+	for i, h := range *c {
+		keys[i] = h.Key
+	}
+	return keys
+}
 
 // Producer Kafka 生产者封装
 type Producer struct {
@@ -37,18 +69,29 @@ func NewProducer(brokers []string, topic string, opts ...kgo.Opt) (*Producer, er
 	}, nil
 }
 
-// ProduceSync 同步发送消息（等待确认）
+// ProduceSync 同步发送消息（等待确认，注入分布式链路上下文）
 func (p *Producer) ProduceSync(ctx context.Context, key, value []byte) error {
+	return p.ProduceSyncWithHeaders(ctx, key, value, nil)
+}
+
+// ProduceSyncWithHeaders 同步发送带自定义 Header 的消息
+func (p *Producer) ProduceSyncWithHeaders(ctx context.Context, key, value []byte, headers []kgo.RecordHeader) error {
 	record := &kgo.Record{
-		Topic: p.topic,
-		Key:   key,
-		Value: value,
+		Topic:   p.topic,
+		Key:     key,
+		Value:   value,
+		Headers: headers,
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// 注入 OpenTelemetry 分布式链路追踪上下文到 Kafka Header
+	carrier := KafkaHeaderCarrier(record.Headers)
+	otel.GetTextMapPropagator().Inject(ctx, &carrier)
+	record.Headers = carrier
+
+	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	results := p.client.ProduceSync(ctx, record)
+	results := p.client.ProduceSync(ctxTimeout, record)
 	for _, result := range results {
 		if result.Err != nil {
 			return fmt.Errorf("failed to produce message: %w", result.Err)
@@ -57,13 +100,18 @@ func (p *Producer) ProduceSync(ctx context.Context, key, value []byte) error {
 	return nil
 }
 
-// ProduceAsync 异步发送消息（高性能路径）
+// ProduceAsync 异步发送消息（高性能路径，注入分布式链路上下文）
 func (p *Producer) ProduceAsync(ctx context.Context, key, value []byte, cb func(error)) {
 	record := &kgo.Record{
 		Topic: p.topic,
 		Key:   key,
 		Value: value,
 	}
+
+	// 注入 OpenTelemetry 分布式链路追踪上下文到 Kafka Header
+	carrier := KafkaHeaderCarrier(record.Headers)
+	otel.GetTextMapPropagator().Inject(ctx, &carrier)
+	record.Headers = carrier
 
 	p.client.Produce(ctx, record, func(r *kgo.Record, err error) {
 		if cb != nil {

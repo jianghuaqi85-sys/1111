@@ -22,6 +22,16 @@ type Config struct {
 	Email         EmailConfig
 	Kafka         KafkaConfig
 	WsGateway     WsGatewayConfig
+	Services      ServicesConfig
+	GatewayMode   string // "auto", "proxy", "monolith"
+}
+
+// ServicesConfig holds URLs for downstream microservices in reverse proxy mode
+type ServicesConfig struct {
+	SeckillURL   string // 秒杀服务地址，如 "http://seckill:8080"
+	OrderURL     string // 订单服务地址，如 "http://order:8080"
+	AdminURL     string // 管理服务地址，如 "http://admin:8080"
+	WsGatewayURL string // WebSocket 网关地址，如 "http://ws-gateway:8081"
 }
 
 // WsGatewayConfig holds WebSocket Gateway configuration for distributed mode
@@ -92,6 +102,13 @@ func Load() (*Config, error) {
 			Endpoint:     getEnv("OTEL_ENDPOINT", "localhost:4317"),
 			ServiceName:  getEnv("OTEL_SERVICE_NAME", "order-system"),
 			ExporterType: getEnv("OTEL_EXPORTER_TYPE", "stdout"),
+		},
+		GatewayMode: getEnv("GATEWAY_MODE", "auto"),
+		Services: ServicesConfig{
+			SeckillURL:   getEnv("SERVICES_SECKILL_URL", ""),
+			OrderURL:     getEnv("SERVICES_ORDER_URL", ""),
+			AdminURL:     getEnv("SERVICES_ADMIN_URL", ""),
+			WsGatewayURL: getEnv("SERVICES_WS_GATEWAY_URL", ""),
 		},
 	}
 
@@ -229,3 +246,15 @@ func parseBrokers(s string) []string {
 	}
 	return brokers
 }
+
+// IsProxyGatewayMode 判断是否运行在微服务反向代理网关模式
+func (c *Config) IsProxyGatewayMode() bool {
+	if c.GatewayMode == "proxy" {
+		return true
+	}
+	if c.GatewayMode == "monolith" {
+		return false
+	}
+	return c.Services.SeckillURL != "" || c.Services.OrderURL != ""
+}
+

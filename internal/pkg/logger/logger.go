@@ -5,7 +5,7 @@ import (
 	"os"
 )
 
-var log *slog.Logger
+var log *slog.Logger = slog.Default()
 
 func Init(level string) {
 	var logLevel slog.Level
