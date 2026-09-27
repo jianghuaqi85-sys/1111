@@ -363,6 +363,40 @@ func (s *EventService) PublishEvent(id uint) error {
 	}
 
 	s.invalidateEventCache(id)
+	_ = s.PrewarmEvent(id)
+	return nil
+}
+
+// PrewarmEvent 显式预热活动元数据与读缓存（防开售瞬间 0 秒冷启动雪崩）
+func (s *EventService) PrewarmEvent(id uint) error {
+	event, err := s.eventRepo.FindByID(id)
+	if err != nil || event == nil {
+		return fmt.Errorf("event not found")
+	}
+
+	ticketTypes, err := s.ticketTypeRepo.FindByEventID(id)
+	if err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	// 1. 预热活动与票种元数据进 Redis
+	if s.redis != nil {
+		eventMeta := map[string]interface{}{"id": event.ID, "status": event.Status}
+		eventData, _ := json.Marshal(eventMeta)
+		_ = s.redis.Client().Set(ctx, fmt.Sprintf("meta:event:%d", id), eventData, 24*time.Hour).Err()
+
+		for _, tt := range ticketTypes {
+			ttMeta := map[string]interface{}{"id": tt.ID, "event_id": tt.EventID, "max_per_user": tt.MaxPerUser}
+			ttData, _ := json.Marshal(ttMeta)
+			_ = s.redis.Client().Set(ctx, fmt.Sprintf("meta:ticket_type:%d", tt.ID), ttData, 24*time.Hour).Err()
+		}
+	}
+
+	// 2. 预热读缓存 (GetEvent / GetEventStock)
+	_, _ = s.GetEvent(id)
+	_, _ = s.GetEventStock(id)
+
 	return nil
 }
 

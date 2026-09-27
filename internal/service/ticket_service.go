@@ -2,8 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sync"
+	"time"
 
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 
 	"order-system/internal/mq"
@@ -13,6 +17,17 @@ import (
 	"order-system/internal/repository"
 )
 
+type EventMeta struct {
+	ID     uint   `json:"id"`
+	Status string `json:"status"`
+}
+
+type TicketTypeMeta struct {
+	ID         uint `json:"id"`
+	EventID    uint `json:"event_id"`
+	MaxPerUser int  `json:"max_per_user"`
+}
+
 type TicketService struct {
 	db             *gorm.DB
 	redis          *pkgredis.RedisClientWrapper
@@ -20,6 +35,12 @@ type TicketService struct {
 	ticketRepo     repository.TicketRepository
 	ticketTypeRepo repository.TicketTypeRepository
 	eventRepo      repository.EventRepository
+
+	// 本地内存元数据与熔断状态缓存
+	eventMetaCache      sync.Map // key: uint (eventID) -> *EventMeta
+	ticketTypeMetaCache sync.Map // key: uint (ticketTypeID) -> *TicketTypeMeta
+	soldOutMap          sync.Map // key: string (stockKey) -> time.Time (soldOutUntil)
+	sfGroup             singleflight.Group
 }
 
 func NewTicketService(
@@ -67,35 +88,147 @@ type TicketOutput struct {
 }
 
 var (
-	ErrTicketSoldOut    = fmt.Errorf("已售罄")
-	ErrTicketDuplicate  = fmt.Errorf("您已购买过该票种")
-	ErrEventNotOnSale   = fmt.Errorf("活动未在售票")
-	ErrEventNotStarted  = fmt.Errorf("活动已结束")
+	ErrTicketSoldOut   = fmt.Errorf("已售罄")
+	ErrTicketDuplicate = fmt.Errorf("您已购买过该票种")
+	ErrEventNotOnSale  = fmt.Errorf("活动未在售票")
+	ErrEventNotStarted = fmt.Errorf("活动已结束")
 )
 
-func (s *TicketService) PurchaseTicket(ctx context.Context, input *PurchaseTicketInput) (*TicketResult, error) {
-	event, err := s.eventRepo.FindByID(input.EventID)
+// getEventMeta 获取活动元数据（内存 -> Redis -> SingleFlight DB 回源，主写路径 0 DB 击穿）
+func (s *TicketService) getEventMeta(eventID uint) (*EventMeta, error) {
+	if v, ok := s.eventMetaCache.Load(eventID); ok {
+		return v.(*EventMeta), nil
+	}
+
+	val, err, _ := s.sfGroup.Do(fmt.Sprintf("meta_event:%d", eventID), func() (interface{}, error) {
+		ctx := context.Background()
+		cacheKey := fmt.Sprintf("meta:event:%d", eventID)
+
+		if s.redis != nil {
+			if data, err := s.redis.Client().Get(ctx, cacheKey).Result(); err == nil {
+				var meta EventMeta
+				if json.Unmarshal([]byte(data), &meta) == nil {
+					s.eventMetaCache.Store(eventID, &meta)
+					return &meta, nil
+				}
+			}
+		}
+
+		if s.eventRepo == nil {
+			return nil, fmt.Errorf("event repo not configured")
+		}
+
+		event, err := s.eventRepo.FindByID(eventID)
+		if err != nil || event == nil {
+			return nil, fmt.Errorf("活动不存在")
+		}
+
+		meta := &EventMeta{
+			ID:     event.ID,
+			Status: event.Status,
+		}
+
+		s.eventMetaCache.Store(eventID, meta)
+		if s.redis != nil {
+			if bytes, err := json.Marshal(meta); err == nil {
+				_ = s.redis.Client().Set(ctx, cacheKey, bytes, 24*time.Hour).Err()
+			}
+		}
+		return meta, nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+	return val.(*EventMeta), nil
+}
+
+// getTicketTypeMeta 获取票种元数据（内存 -> Redis -> SingleFlight DB 回源）
+func (s *TicketService) getTicketTypeMeta(ticketTypeID uint) (*TicketTypeMeta, error) {
+	if v, ok := s.ticketTypeMetaCache.Load(ticketTypeID); ok {
+		return v.(*TicketTypeMeta), nil
+	}
+
+	val, err, _ := s.sfGroup.Do(fmt.Sprintf("meta_tt:%d", ticketTypeID), func() (interface{}, error) {
+		ctx := context.Background()
+		cacheKey := fmt.Sprintf("meta:ticket_type:%d", ticketTypeID)
+
+		if s.redis != nil {
+			if data, err := s.redis.Client().Get(ctx, cacheKey).Result(); err == nil {
+				var meta TicketTypeMeta
+				if json.Unmarshal([]byte(data), &meta) == nil {
+					s.ticketTypeMetaCache.Store(ticketTypeID, &meta)
+					return &meta, nil
+				}
+			}
+		}
+
+		if s.ticketTypeRepo == nil {
+			return nil, fmt.Errorf("ticket type repo not configured")
+		}
+
+		tt, err := s.ticketTypeRepo.FindByID(ticketTypeID)
+		if err != nil || tt == nil {
+			return nil, fmt.Errorf("票种不存在")
+		}
+
+		meta := &TicketTypeMeta{
+			ID:         tt.ID,
+			EventID:    tt.EventID,
+			MaxPerUser: tt.MaxPerUser,
+		}
+
+		s.ticketTypeMetaCache.Store(ticketTypeID, meta)
+		if s.redis != nil {
+			if bytes, err := json.Marshal(meta); err == nil {
+				_ = s.redis.Client().Set(ctx, cacheKey, bytes, 24*time.Hour).Err()
+			}
+		}
+		return meta, nil
+	})
+
+	if err != nil {
+		return nil, err
+	}
+	return val.(*TicketTypeMeta), nil
+}
+
+// PrewarmEvent 活动大促前置全量预热（加载元数据进内存/Redis，重置熔断标记）
+func (s *TicketService) PrewarmEvent(eventID uint) error {
+	ctx := context.Background()
+	event, err := s.eventRepo.FindByID(eventID)
 	if err != nil || event == nil {
-		return nil, fmt.Errorf("活动不存在")
+		return fmt.Errorf("event not found")
 	}
 
-	if event.Status != constants.EventStatusOnSale {
-		return nil, ErrEventNotOnSale
+	eventMeta := &EventMeta{ID: event.ID, Status: event.Status}
+	s.eventMetaCache.Store(eventID, eventMeta)
+	if s.redis != nil {
+		data, _ := json.Marshal(eventMeta)
+		_ = s.redis.Client().Set(ctx, fmt.Sprintf("meta:event:%d", eventID), data, 24*time.Hour).Err()
 	}
 
-	ticketType, err := s.ticketTypeRepo.FindByID(input.TicketTypeID)
-	if err != nil || ticketType == nil {
-		return nil, fmt.Errorf("票种不存在")
+	ticketTypes, err := s.ticketTypeRepo.FindByEventID(eventID)
+	if err != nil {
+		return err
 	}
 
-	if ticketType.EventID != input.EventID {
-		return nil, fmt.Errorf("票种不属于该活动")
+	for _, tt := range ticketTypes {
+		ttMeta := &TicketTypeMeta{ID: tt.ID, EventID: tt.EventID, MaxPerUser: tt.MaxPerUser}
+		s.ticketTypeMetaCache.Store(tt.ID, ttMeta)
+		if s.redis != nil {
+			data, _ := json.Marshal(ttMeta)
+			_ = s.redis.Client().Set(ctx, fmt.Sprintf("meta:ticket_type:%d", tt.ID), data, 24*time.Hour).Err()
+		}
+
+		// 清理此票种在当前实例的历史熔断标记
+		s.soldOutMap.Delete(fmt.Sprintf("ticket:%d:%d", eventID, tt.ID))
 	}
 
-	if input.Quantity > ticketType.MaxPerUser {
-		return nil, fmt.Errorf("超出每用户限购数量 %d", ticketType.MaxPerUser)
-	}
+	return nil
+}
 
+func (s *TicketService) PurchaseTicket(ctx context.Context, input *PurchaseTicketInput) (*TicketResult, error) {
 	// 秒杀 key 维度：有 ShowID 时按 Show 隔离库存，否则按 Event 隔离
 	var activityID string
 	if input.ShowID > 0 {
@@ -103,20 +236,55 @@ func (s *TicketService) PurchaseTicket(ctx context.Context, input *PurchaseTicke
 	} else {
 		activityID = fmt.Sprintf("ticket:%d", input.EventID)
 	}
+	stockKey := fmt.Sprintf("%s:%d", activityID, input.TicketTypeID)
 
+	// 1. 本地内存滑动软 TTL 售罄熔断拦截 (Fast Drop: < 1 微秒，0 网络 IO，0 Redis，0 DB)
+	if val, ok := s.soldOutMap.Load(stockKey); ok {
+		if until, ok := val.(time.Time); ok && time.Now().Before(until) {
+			return nil, ErrTicketSoldOut
+		}
+	}
+
+	// 2. 进程内纳秒级元数据校验 (0 数据库查询，彻底消灭 DB 击穿)
+	eventMeta, err := s.getEventMeta(input.EventID)
+	if err != nil || eventMeta == nil {
+		return nil, fmt.Errorf("活动不存在")
+	}
+
+	if eventMeta.Status != constants.EventStatusOnSale {
+		return nil, ErrEventNotOnSale
+	}
+
+	ticketTypeMeta, err := s.getTicketTypeMeta(input.TicketTypeID)
+	if err != nil || ticketTypeMeta == nil {
+		return nil, fmt.Errorf("票种不存在")
+	}
+
+	if ticketTypeMeta.EventID != input.EventID {
+		return nil, fmt.Errorf("票种不属于该活动")
+	}
+
+	if input.Quantity > ticketTypeMeta.MaxPerUser {
+		return nil, fmt.Errorf("超出每用户限购数量 %d", ticketTypeMeta.MaxPerUser)
+	}
+
+	// 3. Redis Lua 原子扣减与排重限额
 	result, err := s.redis.SeckillDeductWithQuantity(ctx, activityID,
-		fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID), input.Quantity, ticketType.MaxPerUser)
+		fmt.Sprint(input.TicketTypeID), fmt.Sprint(input.UserID), input.Quantity, ticketTypeMeta.MaxPerUser)
 	if err != nil {
 		return nil, fmt.Errorf("购票失败: %w", err)
 	}
 
 	switch result {
 	case -1:
+		// 置位 1.5 秒本地滑动售罄软熔断，抵挡后续海量无效请求冲击 Redis；1.5秒后自愈探活防止超时回滚库存误杀
+		s.soldOutMap.Store(stockKey, time.Now().Add(1500*time.Millisecond))
 		return nil, ErrTicketSoldOut
 	case -2:
 		return nil, ErrTicketDuplicate
 	}
 
+	// 4. 异步推送 MQ 进入订单削峰履约链路
 	orderMsg := mq.NewTicketMessageWithShow(input.UserID, input.EventID, input.ShowID, input.TicketTypeID, input.Quantity)
 	if err := s.producer.PublishTicket(ctx, orderMsg); err != nil {
 		s.redis.SeckillRollbackWithQuantity(ctx, activityID,

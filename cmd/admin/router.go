@@ -87,6 +87,7 @@ func NewAdminRouter(db *gorm.DB, jwtSecret string, redisClient *redis.Client, al
 			adminEvent.PUT("/:id", eventHandler.UpdateEvent)
 			adminEvent.POST("/:id/publish", eventHandler.PublishEvent)
 			adminEvent.POST("/:id/unpublish", eventHandler.UnpublishEvent)
+			adminEvent.POST("/:id/prewarm", eventHandler.PrewarmEvent)
 			adminEvent.POST("/:id/end", eventHandler.EndEvent)
 			adminEvent.POST("/:id/ticket-types", eventHandler.CreateTicketType)
 			adminEvent.PUT("/ticket-types/:id", eventHandler.UpdateTicketType)

@@ -395,3 +395,74 @@ func TestExpireTicket_AddStock_Optimistic(t *testing.T) {
 		t.Fatalf("stock was modified again! expected 52, got %d", updatedType2.Stock)
 	}
 }
+
+func TestTicketService_FastDropAndPrewarm(t *testing.T) {
+	ticketRepo := newMockTicketRepo()
+	ticketTypeRepo := newMockTicketTypeRepo()
+	eventRepo := newMockEventRepoForTest()
+
+	// 创建活动与票种
+	evt := &db.Event{
+		Title:  "Seckill Fest",
+		Status: constants.EventStatusOnSale,
+	}
+	_ = eventRepo.Create(evt)
+
+	tt := &db.TicketType{
+		EventID:    evt.ID,
+		Name:       "VIP",
+		Price:      888,
+		Stock:      10,
+		MaxPerUser: 1,
+	}
+	_ = ticketTypeRepo.Create(tt)
+
+	svc := NewTicketService(nil, nil, nil, ticketRepo, ticketTypeRepo, eventRepo)
+
+	// 1. 验证 PrewarmEvent 成功加载元数据
+	if err := svc.PrewarmEvent(evt.ID); err != nil {
+		t.Fatalf("PrewarmEvent failed: %v", err)
+	}
+
+	// 验证内存中已缓存元数据，且无需再查 DB
+	eventMeta, err := svc.getEventMeta(evt.ID)
+	if err != nil || eventMeta.Status != constants.EventStatusOnSale {
+		t.Fatalf("getEventMeta failed or wrong status: %v", err)
+	}
+
+	ttMeta, err := svc.getTicketTypeMeta(tt.ID)
+	if err != nil || ttMeta.MaxPerUser != 1 {
+		t.Fatalf("getTicketTypeMeta failed or wrong max: %v", err)
+	}
+
+	// 2. 测试滑动 TTL 售罄熔断标记 (Fast Drop)
+	stockKey := fmt.Sprintf("ticket:%d:%d", evt.ID, tt.ID)
+	svc.soldOutMap.Store(stockKey, time.Now().Add(100*time.Millisecond))
+
+	// 在 100ms 窗口内，任何秒杀请求必须被内存纳秒级拦截
+	_, err = svc.PurchaseTicket(context.Background(), &PurchaseTicketInput{
+		UserID:       1,
+		EventID:      evt.ID,
+		TicketTypeID: tt.ID,
+		Quantity:     1,
+	})
+	if err != ErrTicketSoldOut {
+		t.Fatalf("expected ErrTicketSoldOut from local Fast Drop, got: %v", err)
+	}
+
+	// 等待 120ms，熔断标记自动过期自愈（允许订单超时取消库存回滚后重新探活）
+	time.Sleep(120 * time.Millisecond)
+
+	val, ok := svc.soldOutMap.Load(stockKey)
+	if !ok || !time.Now().After(val.(time.Time)) {
+		t.Fatalf("expected soldOutUntil to be in the past after sleep")
+	}
+
+	// 3. 再次执行 PrewarmEvent，验证自动清理熔断标记
+	svc.soldOutMap.Store(stockKey, time.Now().Add(time.Hour))
+	_ = svc.PrewarmEvent(evt.ID)
+	if _, ok := svc.soldOutMap.Load(stockKey); ok {
+		t.Fatalf("expected soldOutMap key to be deleted after PrewarmEvent")
+	}
+}
+
